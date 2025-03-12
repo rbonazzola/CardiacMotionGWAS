@@ -1,157 +1,187 @@
 import os, sys
+import glob
+import re
 
-# HOME = os.environ['HOME']
-REPOS_ROOT = "/mnt/rodrigo/DGX" # f"{HOME}/01_repos"
-os.chdir(REPOS_ROOT)
-
-from paths import *
-
-from CardiacCOMA.config.load_config import load_yaml_config, to_dict
-
+from tqdm import tqdm
+from pprint import pprint
 import pickle as pkl
 
 import numpy as np
 import pandas as pd
-from IPython import embed
+import matplotlib.pyplot as plt
 
-from pprint import pprint
 import logging
+LOGLEVEL = os.getenv("LOGLEVEL", "INFO")
+logging.basicConfig(level=LOGLEVEL)
 
-from copy import deepcopy
-from typing import List
-from tqdm.notebook import tqdm
+import mlflow
 
-import seaborn as sns
-import glob
-import re
-from functools import partial
-import ast
+from cardiac_motion_upe import (
+    BASE_DIR, GWAS_RESULTS_DIR)
 
-from CardiacMotionRL.utils.run_helpers import *
+from cardiac_motion.config.load_config import (
+    load_yaml_config, 
+    to_dict)
 
-logging.basicConfig(
-  level=logging.INFO, 
-  format='%(asctime)s - %(levelname)s - %(message)s',
-  datefmt='%Y-%m-%d %H:%M:%S'
+from cardiac_motion.utils.mlflow_read_helpers import (
+    Run
 )
 
+from loci_helpers import (
+    get_ld_indep_regions,
+    fetch_loci_mapping
+)
 
-EXPERIMENT_DICT = {
-  "3": "RV",
-  "4": "LV",
-  "5": "BV",
-  "6": "LA",
-  "7": "RA",
-  "8": "AO",
-}
-
-regions_df = pd.read_csv(f"{Paths.Repos.GWAS}/data/ld_indep_regions/fourier_ls-all_EUR_hg19_named.bed").set_index('id')
-# latent_dim_c_dict = runs_df[["run_id", "params.latent_dim_c"]].reset_index(drop=True).set_index("run_id").to_dict()['params.latent_dim_c']
-latent_dim_c_dict = runs_df[["params.latent_dim_c"]].to_dict()['params.latent_dim_c']
-# rec_ratio_per_run = runs_df["metrics.val_rec_ratio_to_time_mean"].reset_index().drop("experiment_id", axis=1).set_index("run_id").to_dict()['metrics.val_rec_ratio_to_time_mean']
-rec_ratio_per_run = runs_df[["metrics.val_rec_ratio_to_time_mean"]].to_dict()['metrics.val_rec_ratio_to_time_mean']
-
-msd_static_per_run = runs_df[["metrics.val_recon_loss_c"]].to_dict()['metrics.val_recon_loss_c']
-msd_dynamic_per_run = runs_df[["metrics.val_recon_loss_s"]].to_dict()['metrics.val_recon_loss_s']
-
-run_to_expid_dict = runs_df.reset_index(drop=True).set_index('run_id')["experiment_id"].to_dict() # { k: EXPERIMENT_DICT[v] for k,v in runs_df.reset_index(drop=True).set_index('run_id')["experiment_id"].to_dict().items() }
-run_to_chamber_dict = { k: EXPERIMENT_DICT[v] for k, v in run_to_expid_dict.items() }
+import gwas_pipeline
 
 
-def fetch_loci_mapping():
+class EnsembleGWASResults:
 
-    import requests
-    from io import StringIO
-    # https://docs.google.com/spreadsheets/d/1LbILFyaTHeRPit8v3gwx2Db4uS1Hnx6dibeGHK9zXcU/edit?usp=sharing
-    # LINK = 'https://docs.google.com/spreadsheet/ccc?key=1LbILFyaTHeRPit8v3gwx2Db4uS1Hnx6dibeGHK9zXcU&output=csv'
-    LINK = 'https://docs.google.com/spreadsheet/ccc?key=1XvVDFZSvcWWyVaLaQuTpglOqrCGB6Kdf6c78JJxymYw&output=csv'
-    response = requests.get(LINK)
-    assert response.status_code == 200, 'Wrong status code'
-    loci_mapping_df = pd.read_csv(
-        StringIO(response.content.decode()),
-        sep=","
-    ).set_index("region")
+    runs_df = Run.get_runs()
+
+    regions_df          = get_ld_indep_regions()
+    latent_dim_c_dict   = runs_df[["params.latent_dim_c"]].to_dict()['params.latent_dim_c']
     
-    return loci_mapping_df
+    print(latent_dim_c_dict)
+    rec_ratio_per_run   = runs_df[["metrics.val_rec_ratio_to_time_mean"]].to_dict()['metrics.val_rec_ratio_to_time_mean']
+    msd_static_per_run  = runs_df[["metrics.val_recon_loss_c"]].to_dict()['metrics.val_recon_loss_c']
+    msd_dynamic_per_run = runs_df[["metrics.val_recon_loss_s"]].to_dict()['metrics.val_recon_loss_s']
 
-loci_mapping = fetch_loci_mapping()
+    run_to_expid_dict   = runs_df.reset_index(drop=True).set_index('run_id')["experiment_id"].to_dict()
 
-# TODO: use df.assign(**new_columns_dict) to parse columns
-# with new_columns_dict={"col1": function1, "col2": function2}, etc.
+    expid_to_partition_mapping = { str(k): v for k, v in Run.expid_to_partition_mapping.items() }
 
-class EnsembleResults:
+    # TODO: THIS IS A COMMON PROBLEM, SOLVE IT IN SOME ELEGANT WAY
+    assert type(list(expid_to_partition_mapping.keys())[0]) == type(list(run_to_expid_dict.values())[0]), f"""
+        Keys of expid_to_partition_mapping are not of the right type: f{expid_to_partition_mapping.keys()} vs. {set(run_to_expid_dict.values())}
+    """
     
+    run_to_chamber_dict = dict()
+    for k, v in run_to_expid_dict.items():
+        run_to_chamber_dict[str(k)] = expid_to_partition_mapping[v]
+
+    loci_mapping_df = fetch_loci_mapping()
+    valid_regions = loci_mapping_df.index[loci_mapping_df["duplicated"].isnull()]
+    
+    possible_chambers = { "BV", "LV", "RV", "LA", "RA", "AO" }
+
     def __init__(self, root_dir, expid=None, top_n_runs_per_chamber=None, from_cached=False, cache=None):
         
         self._rootdir = root_dir        
-        self._top_n_runs_per_chamber = top_n_runs_per_chamber
+        self._top_n_runs_per_chamber = top_n_runs_per_chamber        
+        self._cache_file = f"{self._rootdir}/region_assocs_df.pkl"
+        self._collect_summaries(from_cached=from_cached, cache=cache)      
         
-        # self.expid = expid
-        self._collect_summaries(from_cached=from_cached, cache=cache)
-        self.loci_mapping_df = fetch_loci_mapping()
+    
+    @staticmethod
+    def find_summary_files(root_dir):       
+        summary_files = sorted(glob.glob(f"{root_dir}/summaries/*"))
+        logging.info(f"Found {len(summary_files)} files under the folder {root_dir}/summaries")
+        return summary_files
+    
+
+    @staticmethod
+    def get_phenotype_name_summary_files(summary_file):
+        # get basename w/o extension or prefix or suffix                        
+        return re.sub(".*GWAS__|.*GWAS_|__region.*tsv|_region.*tsv", "", summary_file)
+
+
+    @staticmethod
+    def process_aha_summary_file(phenotype, file):
+        magnitude, aha_segment = "_".join(phenotype.split("_")[:-1]), phenotype.split("_")[-1]
+        chamber = "LV"
+        logging.debug(f"Magnitude: {magnitude} / AHA segment: {aha_segment}")
+        assocs_df = pd.read_csv(file).assign(chamber=chamber, magnitude=magnitude, aha_segment=aha_segment, pheno=phenotype)
+        return assocs_df
+
+    
+    @staticmethod
+    def process_latent_variable_summary_file(phenotype, file):
         
-        self._valid_regions = self.loci_mapping_df.index[self.loci_mapping_df["duplicated"].isnull()]
+        try:
+            expid, run_id, zvar = phenotype.split("_")[0], phenotype.split("_")[1], phenotype.split("_")[2]
+            expid = expid.replace("X", "")
+            
+            chamber = EnsembleGWASResults.expid_to_partition_mapping[expid]
+            full_phenoname = f"{run_id}_{zvar}"
+            logging.debug(f"Experiment: {expid} / Run: {run_id} / phenotype: {zvar}")
+            assocs_df = pd.read_csv(file).assign(expid=expid, chamber=chamber, run=run_id, pheno=zvar, full_pheno=full_phenoname)
         
+        except:
+            zvar, run_id = phenotype.split("_")[0], phenotype.split("_")[1]
+            if run_id not in EnsembleGWASResults.run_to_chamber_dict:
+                print(f"{run_id} not in the run-to-chamber dictionary")
+                return None
+            chamber = EnsembleGWASResults.run_to_chamber_dict[run_id]
+            full_phenoname = f"{run_id}_{zvar}"
+            logging.debug(f"Run: {run_id} / phenotype: {zvar}")
+            assocs_df = pd.read_csv(file).assign(run=run_id, pheno=zvar, full_pheno=full_phenoname, chamber=chamber)
+
+        return assocs_df
+
+    @staticmethod
+    def process_traditional_phenotype_summary_file(phenotype, file):
+        logging.debug(f"Phenotype: {phenotype}")
+                    
+        for possible_chamber in ["BV", "LV", "RV", "LA", "RA"]:
+            if possible_chamber in phenotype:
+                chamber = possible_chamber
+                break
+        assocs_df = pd.read_csv(file).assign(pheno=phenotype, chamber=chamber)
+        return assocs_df
+
+    @staticmethod
+    def _type_of_phenotype(phenotype):
+        if "z0" in phenotype:
+            return "latent"
+        elif "aha" in phenotype.lower():
+            return "aha"
+        elif ("_ED_" not in phenotype) and ("_MEAN_" not in phenotype):
+            return "traditional"
+        else:
+            return "other"
         
+
+
     def _collect_summaries(self, from_cached, cache):
         
-        if not os.path.exists(self._rootdir):
-            logging.error(f"Folder {self._rootdir} does not exist. Other folders under the same parent folder are: {', '.join(os.listdir(os.path.dirname(self._rootdir)))}")
+        assert os.path.exists(self._rootdir), f"""
+            Folder {self._rootdir} does not exist. Other folders under the same parent folder are: {', '.join(os.listdir(os.path.dirname(self._rootdir)))}
+        """
         
-        cache_file = f"{self._rootdir}/region_assocs_df.pkl"
-        
-        if from_cached and os.path.exists(cache_file):
-            logging.info(f"Loading cached results from {cache_file}")
-            self.region_assocs_df = pd.read_pickle(f"{cache_file}")
+        if from_cached and os.path.exists(self._cache_file):
+            logging.info(f"Loading cached results from {self._cache_file}")
+            self.region_assocs_df = pd.read_pickle(f"{self._cache_file}")
 
         else:     
 
-            if not os.path.exists(cache_file):
-                logging.info(f"File {cache_file} does not exist. Results will be cached.")
+            if not os.path.exists(self._cache_file):
+                logging.info(f"File {self._cache_file} does not exist. Results will be cached.")
                 cache = True
 
-            summary_files = sorted(glob.glob(f"{self._rootdir}/summaries/*"))                        
-            logging.info(f"Found {len(summary_files)} files under the folder {self._rootdir}/summaries")
+            summary_files = EnsembleGWASResults.find_summary_files(self._rootdir)
+
             zvar_gwas_assocs = []
-                        
             for file in tqdm(summary_files):            
                 
-                pheno = re.sub(".*GWAS__|.*GWAS_|__region.*tsv|_region.*tsv", "", file) # get basename w/o extension or prefix or suffix                        
-                if "z0" in pheno:
-                    try:
-                        # embed()
-                        expid, run_id, zvar = pheno.split("_")[0], pheno.split("_")[1], pheno.split("_")[2]
-                        expid = expid.replace("X", "")
-                        chamber = EXPERIMENT_DICT[expid]
-                        full_phenoname = f"{run_id}_{zvar}"
-                        logging.debug(f"Experiment: {expid} / Run: {run_id} / phenotype: {zvar}")
-                        zvar_gwas_assocs.append(pd.read_csv(file).assign(expid=expid, chamber=chamber, run=run_id, pheno=zvar, full_pheno=full_phenoname))
-                    except:
-                        zvar, run_id = pheno.split("_")[0], pheno.split("_")[1]
-                        chamber = run_to_chamber_dict[run_id]
-                        full_phenoname = f"{run_id}_{zvar}"
-                        logging.debug(f"Run: {run_id} / phenotype: {zvar}")
-                        zvar_gwas_assocs.append(pd.read_csv(file).assign(run=run_id, pheno=zvar, full_pheno=full_phenoname, chamber=chamber))
-    
-                elif (("aha" in pheno) or ("AHA" in pheno)):                
-                    magnitude, aha_segment = "_".join(pheno.split("_")[:-1]), pheno.split("_")[-1] # "_".join(pheno.split("_")[1:])
-                    chamber = "LV"
-                    logging.debug(f"Magnitude: {magnitude} / AHA segment: {aha_segment}")
-                    zvar_gwas_assocs.append(pd.read_csv(file).assign(chamber=chamber, magnitude=magnitude, aha_segment=aha_segment, pheno=pheno))
-                    
-                elif  ("_ED_" not in pheno) and ("_MEAN_" not in pheno):
-                    logging.debug(f"Phenotype: {pheno}")
-                    
-                    for possible_chamber in ["BV", "LV", "RV", "LA", "RA"]:
-                      if possible_chamber in pheno:
-                          chamber = possible_chamber
-                    zvar_gwas_assocs.append(pd.read_csv(file).assign(pheno=pheno, chamber=chamber))
-                                                
-                else:                
+                pheno = EnsembleGWASResults.get_phenotype_name_summary_files(file)
+                
+                type_of_phenotype = EnsembleGWASResults._type_of_phenotype(pheno)
+
+                if type_of_phenotype == "latent":
+                    assocs_df = EnsembleGWASResults.process_latent_variable_summary_file(pheno, file)                    
+                elif type_of_phenotype == "aha":
+                    assocs_df = EnsembleGWASResults.process_aha_summary_file(pheno, file)                                     
+                elif type_of_phenotype == "traditional":
+                    assocs_df = EnsembleGWASResults.process_traditional_phenotype_summary_file(pheno, file)
+                elif type_of_phenotype == "other":                
                     run_id, pheno = pheno.split("_")[0], "_".join(pheno.split("_")[1:])
-                    chamber = run_to_chamber_dict[run_id]
+                    chamber = EnsembleGWASResults.run_to_chamber_dict[run_id]
                     logging.debug(f"Run: {run_id} / phenotype: {pheno}")
-                    zvar_gwas_assocs.append(pd.read_csv(file).assign(run=run_id, pheno=pheno, chamber=chamber))
+                    assocs_df = pd.read_csv(file).assign(run=run_id, pheno=pheno, chamber=chamber)
+                
+                if assocs_df is not None:
+                    zvar_gwas_assocs.append(assocs_df)
                 
             logging.info(f"Collected GWAS summary data for {len(zvar_gwas_assocs)} phenotypes.")
     
@@ -160,9 +190,6 @@ class EnsembleResults:
             region_assocs_df = region_assocs_df.set_index(["pheno", "region"])
             region_assocs_df = region_assocs_df.reset_index()
      
-            # sorted(region_assocs_df[region_assocs_df.P < 5e-8].index.get_level_values("region").unique()
-            # region_assocs_df.iloc[region_assocs_df.index.get_level_values("region") == "chr1_78",].sort_values("P").head(15)
-            
             # This is a way to determine whether we are dealing with latent variables
             if any(region_assocs_df.pheno.apply(lambda x: "z0" in x)):
                 logging.info(f"Assigning dynamic/static label to phenotypes...")
@@ -172,9 +199,9 @@ class EnsembleResults:
                     logging.error(e)
             
             if "run" in region_assocs_df.columns:
-                region_assocs_df["msd_static"] = region_assocs_df.run.apply(lambda x: msd_static_per_run[x])
-                region_assocs_df["msd_dynamic"] = region_assocs_df.run.apply(lambda x: msd_dynamic_per_run[x])
-                region_assocs_df["rec_ratio"] = region_assocs_df.run.apply(lambda x: rec_ratio_per_run[x])
+                region_assocs_df["msd_static"]  = region_assocs_df.run.apply(lambda x: EnsembleGWASResults.msd_static_per_run.get(x, np.nan))
+                region_assocs_df["msd_dynamic"] = region_assocs_df.run.apply(lambda x: EnsembleGWASResults.msd_dynamic_per_run.get(x, np.nan))
+                region_assocs_df["rec_ratio"]   = region_assocs_df.run.apply(lambda x: EnsembleGWASResults.rec_ratio_per_run.get(x, np.nan))
             
             if cache:
                 logging.info(f"Caching results to {self._rootdir}/region_assocs_df.pkl")
@@ -186,7 +213,7 @@ class EnsembleResults:
             logging.info(f"Only the best (at most) {self._top_n_runs_per_chamber} runs per chamber with the best performance will be kept. Filtering...")
             self.region_assocs_df = self._keep_top_n_per_chamber(n=self._top_n_runs_per_chamber)
     
-    
+
     def _keep_top_n_per_chamber(self, n):
         
         rec_losses = []
@@ -201,33 +228,36 @@ class EnsembleResults:
         self.region_assocs_df = self.region_assocs_df[self.region_assocs_df.rec_ratio.apply(lambda x: x in rec_ratios)]
 
         return self.region_assocs_df
-        
-    
-    def _get_variable_type(self, row):
 
-        n_static_variables = int(latent_dim_c_dict[row.run])
+
+    def _get_variable_type(self, row):
+                
+        n_static_variables = int(EnsembleGWASResults.latent_dim_c_dict.get(row.run, -1))
+        if n_static_variables == -1:
+            print(f"Run {row.run} not found in the dictionary of content latent dimension.")
+            return None
         zvar = int(row.pheno[-2:])
         return "static" if zvar < n_static_variables else "dynamic"
+
+
+    def loci_summary(self, only_dynamic=False, only_static=False, per_chamber=False, chamber=None, p_threshold=5e-8):
         
+        assert chamber in { None } | EnsembleGWASResults.possible_chambers, f"Chamber not valid, got {chamber}."
         
-    def loci_summary(self, only_dynamic=False, only_static=False, per_chamber=False, chamber=None):
-        
-        assert chamber in [None, "BV", "LV", "RV", "LA", "RA", "AO"], f"Chamber not valid, got {chamber}."
-        
+        GROUPBY_COLS = ["region"]
         if "run" in self.region_assocs_df.columns:
-            GROUPBY_COLS = ["run", "region"]
-        else:
-            GROUPBY_COLS = ["region"]
-        if "variable_type" in self.region_assocs_df.columns: GROUPBY_COLS.append("variable_type")
-        if per_chamber:                                      GROUPBY_COLS.append("chamber")
+            GROUPBY_COLS.append("run")
+        if "variable_type" in self.region_assocs_df.columns: 
+            GROUPBY_COLS.append("variable_type")
+        if per_chamber:                                      
+            GROUPBY_COLS.append("chamber")
             
-        loci_summary_df = self.region_assocs_df[self.region_assocs_df.P < 5e-8].\
-            reset_index().\
-            groupby(by=GROUPBY_COLS).\
-            aggregate({"CHR":"count", "P": "min"}).\
-            rename({"CHR":"count", "P":"min_P"}, axis=1).\
-            sort_values("count", ascending=False).\
-            sort_values("min_P", ascending=True)
+        loci_summary_df = ( self.region_assocs_df.query("P < @p_threshold")
+            .reset_index()
+            .groupby(by=GROUPBY_COLS)
+            .aggregate({"CHR": "count", "P": "min"}).rename({"CHR": "count", "P": "min_P"}, axis=1)
+            .sort_values("count", ascending=False)
+            .sort_values("min_P", ascending=True))            
         
         if "variable_type" in loci_summary_df.columns:
             if only_dynamic:
@@ -236,14 +266,14 @@ class EnsembleResults:
                 loci_summary_df = loci_summary_df[loci_summary_df.index.get_level_values("variable_type") == "static"]
         
         # Filter regions that are duplicated (according to the spreadsheet)
-        loci_summary_df = loci_summary_df.loc[[x in self._valid_regions for x in loci_summary_df.index.get_level_values("region")]]
+        loci_summary_df = loci_summary_df.loc[[x in EnsembleGWASResults.valid_regions for x in loci_summary_df.index.get_level_values("region")]]
         
         return loci_summary_df
     
     
-    def loci_count(self, per_chamber=False):
+    def loci_count(self, per_chamber=False, p_threshold=5e-8):
         
-        loci_summary_df = self.loci_summary(per_chamber=per_chamber)
+        loci_summary_df = self.loci_summary(per_chamber=per_chamber, p_threshold=p_threshold)
         
         GROUPBY_COLS = ["region", "variable_type"]
         
@@ -266,8 +296,9 @@ class EnsembleResults:
     
     def show_counts(self, count_thr = 5, pvalue_thr=1.5e-10):
         region_count_df = self.loci_count()
+        # display( region_count_df.query("count >= @count_thr or min_p < @pvalue_thr") )
         display( region_count_df[(region_count_df["count"] >= count_thr) | (region_count_df.min_P < pvalue_thr)])
-    
+          
     
     def get_results_for_region(self, region, top_n=20, only_dynamic=False, only_static=False, exp_ids=None):
     
@@ -338,8 +369,6 @@ class EnsembleResults:
         snp_data = self._snp_data()
         counts_df = self.loci_count()
         
-        # counts_df = deepcopy(counts_df)        
-        
         counts_df = counts_df.loc[regions]
         counts_df.min_P = [f"${str(round(float(x[0]), 1))} \times 10^{{{x[1]}}}$" for x in counts_df.min_P.astype(str).str.split("e")]
         counts_df = counts_df.reset_index()
@@ -400,16 +429,16 @@ class EnsembleResults:
             reset_index(drop=True).\
             sort_values(["CHR", "region"]).\
             sort_values(["CHR", "BP"])
-    
-    
-    def counts_per_chamber(self):
-        
-        COL_ORDER = [(variable_type, chamber) for variable_type in ["dynamic", "static"] for chamber in ["LV", "RV", "LA", "RA"]]
 
-        counts_per_chamber = self.loci_count(per_chamber=True).\
-          reset_index().\
-          pivot(index="region", values="count", columns=["variable_type", "chamber"]).\
-          fillna(0).astype(int)[COL_ORDER]
+
+    def get_counts_per_chamber(self, p_threshold=5e-8):
+        
+        COL_ORDER = [(variable_type, chamber) for variable_type in ["dynamic", "static"] for chamber in ["BV", "LV", "RV", "LA", "RA"]]
+
+        counts_per_chamber = self.loci_count(per_chamber=True, p_threshold=p_threshold).\
+            reset_index().\
+            pivot(index="region", values="count", columns=["variable_type", "chamber"]).\
+            fillna(0).astype(int)[COL_ORDER]
         
         ordered_by_dynamic = counts_per_chamber["dynamic"].sum(axis=1).sort_values(ascending=False).index
         total_counts_dynamic = counts_per_chamber.loc[ordered_by_dynamic]["dynamic"].sum(axis=1)
@@ -422,7 +451,8 @@ class EnsembleResults:
         counts_per_chamber.index = [self.loci_mapping_df.loc[region, "candidate_gene"] for region in counts_per_chamber.index]
         
         return counts_per_chamber
-    
+
+
 # def get_significant_loci(
 #     runs_df,
 #     experiment_id, run_id, 
