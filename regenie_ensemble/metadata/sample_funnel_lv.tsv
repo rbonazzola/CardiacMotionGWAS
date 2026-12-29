@@ -1,0 +1,10 @@
+step	n	lost
+latents	95950	0
+genotyped	93855	2095
+in_id_bridge	93630	225
+sex_match	93583	47
+not_het_miss_outlier	93583	0
+no_sex_aneuploidy	93544	39
+kinship_inferred	93543	1
+plausible_volume_curve	91569	1974
+age_centre_present	91154	415
