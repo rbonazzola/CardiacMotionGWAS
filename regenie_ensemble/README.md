@@ -170,6 +170,20 @@ provisional version (p < 1e-5 only); `static_dynamic_index.py` needs the output 
 a formal test. It uses the maximum |z| over latents, which grows with the number of latents, so a replacement based on
 all latents and control variants is under discussion.
 
+**12b. Counts, filters and LaTeX table.** `cardiac_motion_upe/regenie.py` counts the runs with a signal per locus, filters runs by
+hyperparameter or reconstruction error, and writes the table of loci. `metadata/run_info.tsv` has one row per run and was made on
+CSF3 with `scripts/collect_run_info.py`. Tests: `python -m pytest tests`.
+
+```python
+from cardiac_motion_upe.regenie import RegenieEnsembleResults, fetch_candidate_genes
+r = RegenieEnsembleResults("results", "loci_annotated.tsv")
+r.filter_runs("static_representative == 'temporal_mean'").loci_table()
+r.keep_top_n_per_chamber(20).to_latex("loci.tex", strict=True, candidate_genes=fetch_candidate_genes())
+```
+
+When a locus joins several LD regions, this module counts the runs of all of them. The `n_runs_*` columns of `annotate_loci.py`,
+the explorer and the index use only the region of the lead variant, so their counts can be lower.
+
 **13. Explorer.** Builds one HTML file with the loci, regions and effects. It needs no server.
 
 ```bash
