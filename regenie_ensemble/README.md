@@ -153,7 +153,8 @@ sbatch -d afterok:$J scripts/collect_hits.sbatch
 **10. Annotate loci.** Needs internet for the two UCSC gene tables, so it was run outside CSF3.
 
 ```bash
-python scripts/annotate_loci.py gws_loci.tsv loci_annotated.tsv ncbiRefSeqCurated.txt.gz ncbiRefSeqSelect.txt.gz
+python scripts/annotate_loci.py gws_loci.tsv loci_annotated.tsv ncbiRefSeqCurated.txt.gz ncbiRefSeqSelect.txt.gz \
+  gws_lead_per_phenotype_locus.tsv
 ```
 
 **11. Effects of the lead variants in every latent**, significant or not. The default array covers `lv_b01` to `lv_b04`.
@@ -181,8 +182,8 @@ r.filter_runs("static_representative == 'temporal_mean'").loci_table()
 r.keep_top_n_per_chamber(20).to_latex("loci.tex", strict=True, candidate_genes=fetch_candidate_genes())
 ```
 
-When a locus joins several LD regions, this module counts the runs of all of them. The `n_runs_*` columns of `annotate_loci.py`,
-the explorer and the index use only the region of the lead variant, so their counts can be lower.
+When a locus joins several LD regions, all the counts include all its regions. The provisional index (step 12) also takes the best
+signal of each type from any of them, so the static and the dynamic signal can be different variants.
 
 **13. Explorer.** Builds one HTML file with the loci, regions and effects. It needs no server.
 
