@@ -185,6 +185,14 @@ r.keep_top_n_per_chamber(20).to_latex("loci.tex", strict=True, candidate_genes=f
 When a locus joins several LD regions, all the counts include all its regions. The provisional index (step 12) also takes the best
 signal of each type from any of them, so the static and the dynamic signal can be different variants.
 
+**12c. Correlation between latents.** `analysis/latent_correlation.py` compares static and dynamic latents of the same model that
+share a locus with pairs that share none. Its input matrices are the correlations between latents after the GWAS covariates were
+regressed out. Make them first, outside CSF3 (only latent-level results are saved):
+
+```bash
+ssh csf 'bash -s' -- data lv_b01 lv_b02 lv_b03 lv_b04 < scripts/stream_latents.sh | python analysis/latent_matrix.py <out dir> lv_b01_b04
+```
+
 **13. Explorer.** Builds one HTML file with the loci, regions and effects. It needs no server.
 
 ```bash
